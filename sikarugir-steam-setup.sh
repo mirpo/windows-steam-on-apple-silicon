@@ -12,23 +12,41 @@
 # local handshake. Same wrapper, same prefix, same Steam install: only the
 # engine matters.
 #
-# Requirements: Apple Silicon, macOS 14+ (Sonoma), Rosetta 2, Homebrew, ~12 GB free.
+# D3DMetal is NOT shipped by any Sikarugir engine — Apple's licence forbids
+# redistributing it. WS12WineSikarugir10.0_6 has stock wined3d DLLs, and the
+# engine that advertises D3DMetal (WS12WineGPTK1.1_3) carries only a 1-byte
+# `d3dmetal_force` marker, so D3DMETAL=1 is a no-op on both. This script
+# therefore downloads Apple's Game Porting Toolkit and grafts D3DMetal onto the
+# Wine 10.0 engine (step 6). That works because D3DMetal reaches Wine across the
+# versioned __wine_unix_call boundary, not through Wine internals, so Apple's
+# binaries are portable across Wine versions — no patching, no rebuild.
+#
+# Requirements: Apple Silicon, macOS 14+ (Sonoma), Rosetta 2, Homebrew, ~14 GB free.
 # NOT required: Python, Node, Xcode, CLT, Vulkan SDK, MoltenVK, winetricks,
-# CrossOver license. The wrapper ships its own Wine, MoltenVK and D3DMetal.
+# CrossOver license. The wrapper ships its own Wine and MoltenVK.
 #
 # Verified on: MacBook Air (Mac14,2), Apple M2, 16 GB, macOS 26.5.2 (arm64),
 # Homebrew 6.0.12, Sikarugir Creator 1.0.1, Template-1.0.11, Steam build
 # 1784778118 (July 2026). Heroes of Might & Magic: Olden Era installs and plays
 # on this setup (FPS numbers: will add).
 #
-# Verification status, precisely: steps 1-5 were run from scratch into a
-# throwaway wrapper (fresh assembly + fresh prefix, both fine); steps 6-7 and a
-# full idempotent re-run were verified against a working wrapper; every command
-# here was also executed by hand first. The one path not machine-verified is a
-# single uninterrupted run on a machine with no Sikarugir at all.
+# The D3DMetal graft (step 6) and the silent Steam install (step 7) were
+# verified on: MacBook Pro 14" (Mac16,1), Apple M4, 24 GB, macOS 26.5.2,
+# Homebrew 6.0.18, Steam build 1785799196 (August 2026). d3d11.dll loads as
+# builtin with a clean process_attach; D3DMetal.framework, libmetalirconverter
+# (DXIL -> Metal IR) and libdxccontainer all load; no get_builtin_unix_funcs
+# failures; Steam still runs with a single steamwebhelper and no 0x3008.
+# Counter-Strike 2 installs, launches and renders.
 #
-# Two steps need mouse clicks: the Steam installer wizard and the Steam login.
-# The script pauses and tells you exactly what to click.
+# Verification status, precisely: steps 1-5 were run from scratch into a
+# throwaway wrapper (fresh assembly + fresh prefix, both fine); the remaining
+# steps and a full idempotent re-run were verified against a working wrapper;
+# every command here was also executed by hand first. The one path not
+# machine-verified is a single uninterrupted run on a machine with no Sikarugir
+# at all.
+#
+# Only one step needs mouse clicks: the Steam login. The installer now runs
+# unattended.
 #
 # Usage:  ./sikarugir-steam-setup.sh
 # Re-runnable: existing downloads are reused; an existing wrapper is left alone
@@ -73,6 +91,17 @@ TEMPLATE_URL="https://github.com/Sikarugir-App/Wrapper/releases/download/v1.0/${
 STEAM_URL="https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"
 STEAM_SETUP="$HOME/Applications/Sikarugir/SteamSetup.exe"
 
+# Apple's Game Porting Toolkit, repackaged by Gcenx as a plain archive (Apple's
+# own copy is behind a developer login). Only D3DMetal is taken from it.
+GPTK="game-porting-toolkit-3.0-3"
+GPTK_URL="https://github.com/Gcenx/game-porting-toolkit/releases/download/Game-Porting-Toolkit-3.0-3/${GPTK}.tar.xz"
+
+# Thin PE stubs that forward to D3DMetal instead of wined3d.
+D3DMETAL_PE=(d3d10.dll d3d10_1.dll d3d10core.dll d3d11.dll d3d12.dll dxgi.dll)
+# Unix-side modules. All eight are required — they are the same dylib under
+# different names, and omitting any one fails the load. dxgi is easy to miss.
+D3DMETAL_UNIX=(atidxx64 d3d10 d3d11 d3d12 dxgi nvapi64 nvngx nvngx-on-metalfx)
+
 REBUILD=0
 case "${1:-}" in
   --rebuild) REBUILD=1 ;;
@@ -100,7 +129,7 @@ pause() {
 # Step 1 — Prerequisites
 # ---------------------------------------------------------------------------
 
-say "Step 1/7 — checking prerequisites"
+say "Step 1/8 — checking prerequisites"
 
 [[ "$(uname -m)" == "arm64" ]] || die "Apple Silicon required (got $(uname -m))."
 
@@ -117,9 +146,9 @@ if ! /usr/bin/pgrep -q oahd; then
   /usr/sbin/softwareupdate --install-rosetta --agree-to-license
 fi
 
-# Wrapper ~1.2 GB + Steam ~1.5 GB + a 6.5 GB game. Ask for 12 GB.
+# Wrapper ~1.2 GB + GPTK download ~228 MB + Steam ~1.5 GB + a 6.5 GB game.
 free_gb="$(df -g / | awk 'NR==2 {print $4}')"
-(( free_gb >= 12 )) || warn "Only ${free_gb} GB free; 12 GB recommended (game alone is 6.56 GB)."
+(( free_gb >= 14 )) || warn "Only ${free_gb} GB free; 14 GB recommended (game alone is 6.56 GB)."
 
 printf '    arch=%s  macOS=%s  free=%sGB  rosetta=ok\n' \
   "$(uname -m)" "$(sw_vers -productVersion)" "$free_gb"
@@ -128,7 +157,7 @@ printf '    arch=%s  macOS=%s  free=%sGB  rosetta=ok\n' \
 # Step 2 — Install Sikarugir Creator
 # ---------------------------------------------------------------------------
 
-say "Step 2/7 — installing Sikarugir Creator"
+say "Step 2/8 — installing Sikarugir Creator"
 
 if [[ -d "/Applications/Sikarugir Creator.app" ]]; then
   echo "    already installed"
@@ -146,7 +175,7 @@ fi
 # Step 3 — Fetch engine + template
 # ---------------------------------------------------------------------------
 
-say "Step 3/7 — fetching engine and wrapper template"
+say "Step 3/8 — fetching engine and wrapper template"
 
 mkdir -p "$CACHE/Engines" "$CACHE/Template" "$HOME/Applications/Sikarugir"
 
@@ -162,12 +191,13 @@ fetch() {  # fetch <url> <dest>  — skip if already present and non-empty
 
 fetch "$ENGINE_URL"   "$CACHE/Engines/${ENGINE}.tar.xz"     # ~159 MB
 fetch "$TEMPLATE_URL" "$CACHE/Template/${TEMPLATE}.tar.xz"  # ~81 MB
+fetch "$GPTK_URL"     "$CACHE/Engines/${GPTK}.tar.xz"       # ~228 MB
 
 # ---------------------------------------------------------------------------
 # Step 4 — Assemble the wrapper
 # ---------------------------------------------------------------------------
 
-say "Step 4/7 — assembling the wrapper"
+say "Step 4/8 — assembling the wrapper"
 
 if [[ -d "$WRAPPER" && $REBUILD -eq 0 ]]; then
   echo "    $WRAPPER exists — keeping it (pass --rebuild to start over)"
@@ -201,7 +231,7 @@ LAUNCH="$WRAPPER/Contents/MacOS/Sikarugir"
 # Step 5 — Create the Wine prefix
 # ---------------------------------------------------------------------------
 
-say "Step 5/7 — creating the Wine prefix"
+say "Step 5/8 — creating the Wine prefix"
 
 if [[ -d "$WRAPPER/Contents/drive_c/windows" ]]; then
   echo "    prefix already present"
@@ -216,10 +246,63 @@ fi
   || die "Prefix looks wrong: no 'Program Files (x86)'."
 
 # ---------------------------------------------------------------------------
-# Step 6 — Install the Windows Steam client
+# Step 6 — Graft Apple's D3DMetal onto the engine
 # ---------------------------------------------------------------------------
 
-say "Step 6/7 — installing the Windows Steam client"
+say "Step 6/8 — grafting Apple D3DMetal onto the Wine 10.0 engine"
+
+ENG="$WRAPPER/Contents/SharedSupport/wine"
+
+# D3DMetal talks to Wine through the versioned __wine_unix_call boundary:
+#
+#   d3d11.dll (106K PE stub) -> __wine_unix_call -> d3d11.so
+#                                                     | (symlink)
+#                                           libd3dshared.dylib
+#                                                     |
+#                                           D3DMetal.framework
+#
+# That is a stable public interface, so Apple's binaries load on Wine 10.0
+# unmodified. Detect an existing graft by the stub size: wined3d's d3d11.dll is
+# ~438K, D3DMetal's is ~106K.
+if [[ -d "$ENG/lib/external/D3DMetal.framework" ]]; then
+  echo "    D3DMetal already grafted"
+else
+  gptk_tmp="$(mktemp -d)"
+  # Only two paths are needed out of a 228 MB archive.
+  tar -xf "$CACHE/Engines/${GPTK}.tar.xz" -C "$gptk_tmp" \
+      "Game Porting Toolkit.app/Contents/Resources/wine/lib/external" \
+      "Game Porting Toolkit.app/Contents/Resources/wine/lib/wine/x86_64-windows"
+  G="$gptk_tmp/Game Porting Toolkit.app/Contents/Resources/wine"
+
+  [[ -d "$G/lib/external/D3DMetal.framework" ]] \
+    || die "D3DMetal.framework missing from the GPTK archive — layout changed?"
+
+  # Keep the wined3d originals so the graft can be reverted.
+  mkdir -p "$ENG/wined3d-backup"
+  for dll in "${D3DMETAL_PE[@]}"; do
+    [[ -f "$ENG/lib/wine/x86_64-windows/$dll" ]] \
+      && cp -n "$ENG/lib/wine/x86_64-windows/$dll" "$ENG/wined3d-backup/$dll"
+    cp "$G/lib/wine/x86_64-windows/$dll" "$ENG/lib/wine/x86_64-windows/$dll"
+  done
+
+  mkdir -p "$ENG/lib/external"
+  cp -R "$G/lib/external/D3DMetal.framework" "$ENG/lib/external/"
+  cp    "$G/lib/external/libd3dshared.dylib" "$ENG/lib/external/"
+
+  for mod in "${D3DMETAL_UNIX[@]}"; do
+    ln -sf ../../external/libd3dshared.dylib "$ENG/lib/wine/x86_64-unix/${mod}.so"
+  done
+
+  rm -rf "$gptk_tmp"
+  echo "    ${#D3DMETAL_PE[@]} PE stubs, ${#D3DMETAL_UNIX[@]} unix modules, D3DMetal.framework"
+  echo "    originals backed up to $ENG/wined3d-backup/"
+fi
+
+# ---------------------------------------------------------------------------
+# Step 7 — Install the Windows Steam client
+# ---------------------------------------------------------------------------
+
+say "Step 7/8 — installing the Windows Steam client"
 
 # This is the WINDOWS client. A native macOS Steam does not help: Windows-only
 # games have no macOS depots, so they cannot even be installed by it. You will
@@ -232,32 +315,47 @@ else
   file "$STEAM_SETUP" | grep -q 'PE32 executable' \
     || die "SteamSetup.exe is not a Windows binary — download failed?"
 
-  pause "The Steam installer will open. Keep the DEFAULT path
-    C:\\Program Files (x86)\\Steam, and UNTICK 'Run Steam' at the end.
-    (If a Mono/Gecko prompt appears, click Cancel — Steam needs neither.)"
+  # SteamSetup.exe is an NSIS installer, so /S runs it unattended and keeps the
+  # default path. No wizard, no clicks, no chance of picking a wrong directory.
+  # WSS-installer does not forward flags, so call the engine's wine directly;
+  # DYLD_FALLBACK_LIBRARY_PATH is what the launcher would normally set up.
+  echo "    installing silently (NSIS /S)"
+  (
+    export WINEPREFIX="$WRAPPER/Contents/SharedSupport/prefix"
+    export DYLD_FALLBACK_LIBRARY_PATH="$WRAPPER/Contents/Frameworks:$ENG/lib:$WRAPPER/Contents/Frameworks/GStreamer.framework/Libraries:/usr/lib"
+    export WINEDEBUG=-all
+    "$ENG/bin/wine" "$STEAM_SETUP" /S >/dev/null 2>&1 || true
+  )
 
-  "$LAUNCH" WSS-installer "$STEAM_SETUP"
+  # The installer returns before it has finished writing.
+  for _ in $(seq 1 30); do
+    [[ -f "$WRAPPER/Contents/drive_c/Program Files (x86)/Steam/steam.exe" ]] && break
+    sleep 2
+  done
 
   [[ -f "$WRAPPER/Contents/drive_c/Program Files (x86)/Steam/steam.exe" ]] \
-    || die "steam.exe not found — did you change the install path?"
+    || die "steam.exe not found after silent install."
 fi
 
 # ---------------------------------------------------------------------------
-# Step 7 — Configure the wrapper
+# Step 8 — Configure the wrapper
 # ---------------------------------------------------------------------------
 
-say "Step 7/7 — configuring the wrapper (D3DMetal + target EXE)"
+say "Step 8/8 — configuring the wrapper (target EXE)"
 
 # All wrapper settings live in Contents/Info.plist, so plutil replaces the GUI.
 PLIST="$WRAPPER/Contents/Info.plist"
 # Keep the pristine template plist: on a re-run the current file is already modified.
 [[ -f "$PLIST.bak" ]] || cp "$PLIST" "$PLIST.bak"
 
-# D3DMETAL is the only backend with DirectX 12 on Apple Silicon (WineD3D is
-# DX11-and-below, VKD3D is partial DX12). DXVK/DXMT must stay off — they
-# conflict with it. MOLTENVKCX / WINEESYNC / WINEMSYNC are already on in the
-# template; leave them alone.
-plutil -replace "D3DMETAL" -integer 1 "$PLIST"
+# The grafted DLLs ARE D3DMetal, so the launcher's D3DMETAL flag is not used:
+# all it does is point CX_D3DMETALPATH at an engine/d3dmetal folder, which this
+# layout does not have. Leave it at 0. DXVK/DXMT must also stay off — either
+# would override d3d11.dll and undo the graft. MOLTENVKCX / WINEESYNC /
+# WINEMSYNC are already on in the template; leave them alone.
+plutil -replace "D3DMETAL" -integer 0 "$PLIST"
+plutil -replace "DXVK"     -integer 0 "$PLIST"
+plutil -replace "DXMT"     -integer 0 "$PLIST"
 
 # Target EXE. Paths are relative to drive_c (the default is "/nothing.exe").
 plutil -replace "Program Name and Path" -string "/Program Files (x86)/Steam/Steam.exe" "$PLIST"

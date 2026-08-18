@@ -11,7 +11,7 @@ using Sikarugir (Wineskin's successor, formerly Kegworks), with D3DMetal for Dir
 
 ## The whole procedure
 
-Seven steps, in order. Steps 5 and 7 need the user at the mouse; the rest is
+Eight steps, in order. Only the final login needs the user at the mouse; the rest is
 non-interactive. `sikarugir-steam-setup.sh` runs exactly this, plus preflight checks and
 idempotency guards.
 
@@ -44,20 +44,78 @@ rm -rf "$tmp"
 "$LAUNCH" WSS-wineprefixcreate
 ls "$WRAPPER/Contents/drive_c"     # need "Program Files" AND "Program Files (x86)"
 
-# 5. Install the Windows Steam client (GUI wizard; keep the default path)
+# 5. Graft Apple D3DMetal onto the engine — no engine ships it (see below)
+ENG="$WRAPPER/Contents/SharedSupport/wine"
+curl -fL -o "$CACHE/Engines/gptk.tar.xz" \
+  https://github.com/Gcenx/game-porting-toolkit/releases/download/Game-Porting-Toolkit-3.0-3/game-porting-toolkit-3.0-3.tar.xz
+g="$(mktemp -d)"
+tar -xf "$CACHE/Engines/gptk.tar.xz" -C "$g" \
+  "Game Porting Toolkit.app/Contents/Resources/wine/lib/external" \
+  "Game Porting Toolkit.app/Contents/Resources/wine/lib/wine/x86_64-windows"
+G="$g/Game Porting Toolkit.app/Contents/Resources/wine"
+mkdir -p "$ENG/wined3d-backup" "$ENG/lib/external"
+for d in d3d10.dll d3d10_1.dll d3d10core.dll d3d11.dll d3d12.dll dxgi.dll; do
+  cp -n "$ENG/lib/wine/x86_64-windows/$d" "$ENG/wined3d-backup/$d"
+  cp "$G/lib/wine/x86_64-windows/$d" "$ENG/lib/wine/x86_64-windows/$d"
+done
+cp -R "$G/lib/external/D3DMetal.framework" "$ENG/lib/external/"
+cp    "$G/lib/external/libd3dshared.dylib" "$ENG/lib/external/"
+for m in atidxx64 d3d10 d3d11 d3d12 dxgi nvapi64 nvngx nvngx-on-metalfx; do
+  ln -sf ../../external/libd3dshared.dylib "$ENG/lib/wine/x86_64-unix/$m.so"
+done
+rm -rf "$g"
+
+# 6. Install the Windows Steam client — NSIS /S, unattended, keeps default path
 curl -fL -o "$HOME/Applications/Sikarugir/SteamSetup.exe" \
   https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe
-"$LAUNCH" WSS-installer "$HOME/Applications/Sikarugir/SteamSetup.exe"
+WINEPREFIX="$WRAPPER/Contents/SharedSupport/prefix" \
+DYLD_FALLBACK_LIBRARY_PATH="$WRAPPER/Contents/Frameworks:$ENG/lib:$WRAPPER/Contents/Frameworks/GStreamer.framework/Libraries:/usr/lib" \
+  "$ENG/bin/wine" "$HOME/Applications/Sikarugir/SteamSetup.exe" /S
 
-# 6. Configure via plutil — no GUI needed. Paths are relative to drive_c.
+# 7. Configure via plutil — no GUI needed. Paths are relative to drive_c.
 PLIST="$WRAPPER/Contents/Info.plist"
-plutil -replace "D3DMETAL" -integer 1 "$PLIST"
+plutil -replace "D3DMETAL" -integer 0 "$PLIST"
 plutil -replace "Program Name and Path" -string "/Program Files (x86)/Steam/Steam.exe" "$PLIST"
 plutil -replace "Skip Gecko" -integer 1 "$PLIST"
 plutil -replace "Skip Mono"  -integer 1 "$PLIST"
 
-# 7. Launch, then the user logs in
+# 8. Launch, then the user logs in
 open "$WRAPPER"
+```
+
+## Second decisive fact — no engine ships D3DMetal
+
+**`D3DMETAL=1` is a no-op on every published engine.** Apple's licence forbids
+redistributing D3DMetal, so nobody bundles it:
+
+| DLL | `WS12WineSikarugir10.0_6` | `WS12WineGPTK1.1_3` | Apple GPTK 3.0-3 |
+|---|---|---|---|
+| `d3d11.dll` | 438272 (wined3d) | 458752 (wined3d) | **106496** (D3DMetal stub) |
+| `dxgi.dll`  | 237568 | 253952 | **86016** |
+
+`WS12WineGPTK1.1_3`'s `d3dmetal_force` is a **1-byte marker file**, not a
+payload. Neither engine has `lib/external/` or `x86_64-unix/d3d11.so`. The
+launcher resolves `CX_D3DMETALPATH` from an `engine/d3dmetal` folder that no
+engine provides. Runtime proof — Steam's own `GpuTopology` query reports
+`driver_id: k_EGpuDriverId_MoltenVK`.
+
+Building a wrapper on Apple's GPTK Wine wholesale gives working D3DMetal but a
+`steamwebhelper` crash-restart loop (11 restarts, 11 crash dumps, a new CEF
+process every 10 s) — the same failure family as 0x3008. So Steam and D3DMetal
+each work, on engines that exclude the other.
+
+**They compose.** D3DMetal reaches Wine across the versioned `__wine_unix_call`
+boundary — thin PE stub → unix `.so` symlink → `libd3dshared.dylib` →
+`D3DMetal.framework` — not through Wine internals. That is a stable public
+interface, so Apple's binaries load on Wine 10.0 unmodified. Step 5 above does
+the graft. All eight unix modules are required; omitting `dxgi.so` fails the
+load even when `d3d10/11/12` are present.
+
+Verify:
+
+```bash
+DYLD_PRINT_LIBRARIES=1 "$ENG/bin/wine" 'C:\windows\system32\rundll32.exe' 'd3d11.dll,Dummy' 2>&1 \
+  | grep -E "libmetalirconverter|D3DMetal"     # want hits
 ```
 
 ## Decisive fact — read before diagnosing anything
@@ -80,11 +138,12 @@ cat "$WRAPPER/Contents/SharedSupport/wine/version"   # want: wine sikarugir 10.0
 | macOS 14+ (Sonoma) | `sw_vers -productVersion` |
 | Rosetta 2 | `/usr/bin/pgrep -q oahd` — required, Wine runs x86 code |
 | Homebrew | `command -v brew` |
-| ~12 GB free | wrapper 1.2 + Steam 1.5 + a ~6.5 GB game |
+| ~14 GB free | wrapper 1.2 + GPTK 0.23 + Steam 1.5 + a ~6.5 GB game |
 
 Not required, do not suggest installing: Python, Node, Xcode, Command Line Tools, Vulkan
-SDK, MoltenVK, winetricks, a CrossOver license. The wrapper ships its own Wine, MoltenVK
-and D3DMetal.
+SDK, MoltenVK, winetricks, a CrossOver license. The wrapper ships its own Wine and
+MoltenVK. It does NOT ship D3DMetal — that is downloaded from Apple's Game Porting
+Toolkit and grafted on (step 5).
 
 ## Wrapper CLI — the GUI is never required
 
@@ -106,7 +165,7 @@ Read with `plutil -p`, write with `plutil -replace`. Relevant keys:
 
 | Key | Value | Note |
 |---|---|---|
-| `D3DMETAL` | `1` | only backend with **DX12** on Apple Silicon; WineD3D is DX11-and-below, VKD3D partial |
+| `D3DMETAL` | `0` | no-op: only sets `CX_D3DMETALPATH` to an `engine/d3dmetal` folder no engine ships. The grafted DLLs *are* D3DMetal |
 | `DXVK`, `DXMT`, `D9VK`, `CNC_DDRAW` | `0` | conflict with D3DMetal |
 | `Program Name and Path` | `/Program Files (x86)/Steam/Steam.exe` | relative to `drive_c`; default is `/nothing.exe` |
 | `Program Flags` | *(empty)* | see debunked list |
@@ -214,6 +273,9 @@ Derived from a real debugging session, not from documentation.
 - Verified on: MacBook Air (Mac14,2), Apple M2, 16 GB, macOS 26.5.2 arm64, Homebrew
   6.0.12, Sikarugir Creator 1.0.1, Template-1.0.11, Steam build 1784778118 (July 2026),
   with *Heroes of Might & Magic: Olden Era* (Steam appid 3105440) — installs and plays.
+- D3DMetal graft and silent Steam install verified on: MacBook Pro 14" (Mac16,1), Apple
+  M4, 24 GB, macOS 26.5.2 arm64, Homebrew 6.0.18, Steam build 1785799196 (August 2026),
+  with *Counter-Strike 2* (Steam appid 730) — installs, launches and renders.
 - Wrapper assembly and prefix creation were exercised from scratch; the rest was verified
   against a working wrapper and by hand. Not machine-verified: one uninterrupted run on a
   machine with no Sikarugir at all.

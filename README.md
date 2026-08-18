@@ -55,8 +55,10 @@ winetricks or a CrossOver license. The wrapper brings its own Wine, MoltenVK and
   the empty wrapper `.app` the engine is dropped into.
 - **[SteamSetup.exe](https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe)** —
   the official Windows Steam installer, run inside the wrapper.
-- **D3DMetal** — ships with the engine, switched on with one key in `Contents/Info.plist`.
-  It is the only backend with DirectX 12 on Apple Silicon.
+- **[Game Porting Toolkit](https://github.com/Gcenx/game-porting-toolkit)** — Apple's
+  **D3DMetal**, the only backend with DirectX 12 on Apple Silicon. No Sikarugir engine
+  ships it (Apple's licence forbids redistribution), so it is downloaded and grafted onto
+  the engine.
 
 Those two download links point at fixed release tags. Newer versions are listed in
 [`EngineList.txt`](https://raw.githubusercontent.com/Sikarugir-App/Engines/main/EngineList.txt)
@@ -72,10 +74,12 @@ and [`NewestVersion.txt`](https://raw.githubusercontent.com/Sikarugir-App/Wrappe
 5. Create the Wine prefix. It must end up 64-bit with WoW64 — both `Program Files` and
    `Program Files (x86)` have to exist, because the Steam client is 32-bit and games are
    64-bit.
-6. Install the Windows Steam client. **You click here:** keep the default path
-   `C:\Program Files (x86)\Steam`, untick *Run Steam* at the end.
-7. Set `D3DMETAL` and the target `.exe` in `Contents/Info.plist`, then launch.
-   **You click here too:** log into Steam.
+6. Graft Apple's D3DMetal onto the engine: six PE stubs, eight unix modules and
+   `D3DMetal.framework`. The wined3d originals are kept in `engine/wined3d-backup/`.
+7. Install the Windows Steam client, unattended (`SteamSetup.exe` is NSIS, so `/S`
+   installs silently at the default path).
+8. Set the target `.exe` in `Contents/Info.plist`, then launch.
+   **You click here:** log into Steam.
 
 First launch takes a few minutes — the bootstrapper downloads the current client and the
 window may look frozen. Then, inside Steam, turn off *Settings → Interface → Enable GPU
